@@ -9,9 +9,7 @@ limits and never extracted to disk.
 """
 
 import hashlib
-import json
 import os
-import plistlib
 import posixpath
 import re
 import zipfile
@@ -19,26 +17,19 @@ from typing import Any, Dict, List, Optional
 
 from ..dynamic.patterns import scan_text
 from . import macho
+from .checks import (
+    HIGH_CONFIDENCE_SECRET_CATEGORIES, TEXT_EXTENSIONS, IOSChecks, parse_plist,
+    secret_hits, usage_permissions,
+)
 
 MAX_PLIST_BYTES = 8 * 1024 * 1024
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 MAX_BINARY_BYTES = 512 * 1024 * 1024
 MAX_BINARY_SCAN_BYTES = 64 * 1024 * 1024
 MAX_RESOURCE_FILES = 5000
-MAX_SECRET_FINDINGS = 50
-MIN_RECOMMENDED_IOS = (16, 0)
 
-TEXT_EXTENSIONS = {
-    ".plist", ".json", ".js", ".xml", ".strings", ".txt", ".config", ".cfg",
-    ".conf", ".env", ".html", ".htm", ".yaml", ".yml", ".properties", ".pem", ".ini",
-}
 KEY_BUNDLE_EXTENSIONS = {".p12", ".pfx"}
 DATABASE_EXTENSIONS = {".sqlite", ".sqlite3", ".db", ".realm"}
-
-# Secret categories trusted when found in raw binary strings; looser
-# patterns (emails, card-like numbers) are too noisy in compiled code.
-BINARY_SECRET_CATEGORIES = {"AWS Access Key ID", "Google API Key", "Private Key Block", "JWT"}
-RESOURCE_SKIP_CATEGORIES = {"Email Address"}
 
 STACK_CANARY_SYMBOLS = {"___stack_chk_guard", "___stack_chk_fail"}
 ARC_SYMBOLS = {"_objc_release", "_objc_storeStrong", "_objc_retainAutoreleasedReturnValue"}
@@ -57,45 +48,14 @@ PROBE_SYMBOLS = (
 )
 
 _APP_INFO_PLIST = re.compile(r"^Payload/[^/]+\.app/Info\.plist$")
-_MAX_FLATTEN_DEPTH = 32
-
-
-def _flatten(obj: Any, key: str = "", depth: int = 0) -> List[str]:
-    """Render nested plist/JSON data as `key = value` lines."""
-    if depth > _MAX_FLATTEN_DEPTH:
-        return []
-    if isinstance(obj, dict):
-        return [line for k, v in obj.items() for line in _flatten(v, str(k), depth + 1)]
-    if isinstance(obj, list):
-        return [line for v in obj for line in _flatten(v, key, depth + 1)]
-    if isinstance(obj, (bytes, bytearray)):
-        return []
-    return [f"{key} = {obj}" if key else str(obj)]
-
-
-class IPAAnalyzer:
+class IPAAnalyzer(IOSChecks):
     """Static analyzer for .ipa archives, producing the shared results format."""
 
     file_type = "IPA"
 
     def __init__(self, file_path: str):
         self.file_path = file_path
-        self.findings: List[Dict[str, Any]] = []
-        self._secret_findings = 0
-        self._secret_truncated = False
-
-    def add_finding(self, severity: str, title: str, description: str,
-                    owasp_category: Optional[str] = None,
-                    cwe: Optional[str] = None,
-                    recommendation: Optional[str] = None):
-        finding = {"severity": severity, "title": title, "description": description}
-        if owasp_category:
-            finding["owasp_category"] = owasp_category
-        if cwe:
-            finding["cwe"] = cwe
-        if recommendation:
-            finding["recommendation"] = recommendation
-        self.findings.append(finding)
+        self._init_checks()
 
     def analyze(self) -> Dict[str, Any]:
         try:
@@ -108,11 +68,11 @@ class IPAAnalyzer:
             info = self._load_info_plist(archive, app_dir)
             metadata = self._metadata(info)
 
-            self._check_ats(info)
-            self._check_url_schemes(info, metadata)
-            self._check_permissions(info, metadata)
-            self._check_min_os(metadata)
-            self._check_file_sharing(info)
+            self.check_ats(info)
+            metadata["url_schemes"] = self.check_url_schemes(info)
+            self.check_permissions(metadata["permissions"])
+            self.check_min_os(metadata["min_os_version"])
+            self.check_file_sharing(info)
 
             profile = self._load_profile(archive, app_dir)
             target = self._analyze_binary(archive, app_dir, info, metadata)
@@ -121,12 +81,7 @@ class IPAAnalyzer:
             self._check_signing(entitlements, profile, metadata)
             self._check_resources(archive, app_dir)
 
-        if self._secret_truncated:
-            self.add_finding(
-                "INFO", "Additional Secret Matches Not Shown",
-                f"More than {MAX_SECRET_FINDINGS} potential secrets were found; "
-                f"only the first {MAX_SECRET_FINDINGS} are reported.",
-            )
+        self.finish_secrets()
 
         return {
             "file_path": self.file_path,
@@ -155,16 +110,9 @@ class IPAAnalyzer:
             return None
         return None if len(data) > limit else data
 
-    @staticmethod
-    def _parse_plist(data: bytes) -> Optional[Any]:
-        try:
-            return plistlib.loads(data)
-        except Exception:  # untrusted input: any malformed plist is just skipped
-            return None
-
     def _load_info_plist(self, archive: zipfile.ZipFile, app_dir: str) -> Dict[str, Any]:
         data = self._read(archive, app_dir + "Info.plist", MAX_PLIST_BYTES)
-        info = self._parse_plist(data) if data is not None else None
+        info = parse_plist(data) if data is not None else None
         if not isinstance(info, dict):
             raise ValueError("Info.plist is missing, too large, or malformed")
         return info
@@ -191,128 +139,8 @@ class IPAAnalyzer:
             "min_os_version": info.get("MinimumOSVersion"),
             "sdk_version": info.get("DTPlatformVersion"),
             "executable": info.get("CFBundleExecutable"),
-            "permissions": sorted(k for k in info if str(k).endswith("UsageDescription")),
+            "permissions": usage_permissions(info),
         }
-
-    def _check_ats(self, info: Dict[str, Any]) -> None:
-        ats = info.get("NSAppTransportSecurity")
-        if not isinstance(ats, dict):
-            return
-        owasp = "M3: Insecure Communication"
-
-        if ats.get("NSAllowsArbitraryLoads") is True:
-            self.add_finding(
-                "HIGH", "App Transport Security Disabled Globally",
-                "NSAllowsArbitraryLoads is true, allowing cleartext HTTP and weak "
-                "TLS to any domain.",
-                owasp_category=owasp, cwe="CWE-319",
-                recommendation="Remove NSAllowsArbitraryLoads; add narrowly scoped "
-                               "NSExceptionDomains only where unavoidable.",
-            )
-        if ats.get("NSAllowsArbitraryLoadsInWebContent") is True:
-            self.add_finding(
-                "MEDIUM", "ATS Disabled for Web Content",
-                "NSAllowsArbitraryLoadsInWebContent is true, so web views may load "
-                "insecure content.",
-                owasp_category=owasp, cwe="CWE-319",
-                recommendation="Load only HTTPS content in web views.",
-            )
-        if ats.get("NSAllowsArbitraryLoadsForMedia") is True:
-            self.add_finding(
-                "LOW", "ATS Disabled for Media",
-                "NSAllowsArbitraryLoadsForMedia is true, so AV media may be loaded "
-                "over insecure connections.",
-                owasp_category=owasp, cwe="CWE-319",
-            )
-
-        domains = ats.get("NSExceptionDomains")
-        if not isinstance(domains, dict):
-            return
-        for domain, cfg in domains.items():
-            if not isinstance(cfg, dict):
-                continue
-            scope = f"{domain} and its subdomains" if cfg.get("NSIncludesSubdomains") is True else str(domain)
-            if (cfg.get("NSExceptionAllowsInsecureHTTPLoads") is True
-                    or cfg.get("NSTemporaryExceptionAllowsInsecureHTTPLoads") is True):
-                self.add_finding(
-                    "MEDIUM", f"Cleartext HTTP Allowed for {domain}",
-                    f"An ATS exception allows insecure HTTP loads for {scope}.",
-                    owasp_category=owasp, cwe="CWE-319",
-                    recommendation="Serve this domain over HTTPS and remove the exception.",
-                )
-            tls = cfg.get("NSExceptionMinimumTLSVersion") or cfg.get("NSTemporaryExceptionMinimumTLSVersion")
-            if tls in ("TLSv1.0", "TLSv1.1"):
-                self.add_finding(
-                    "MEDIUM", f"Outdated TLS Version Allowed for {domain}",
-                    f"The ATS exception for {scope} permits {tls}, which is deprecated.",
-                    owasp_category=owasp, cwe="CWE-326",
-                    recommendation="Require TLS 1.2 or later.",
-                )
-            if (cfg.get("NSExceptionRequiresForwardSecrecy") is False
-                    or cfg.get("NSTemporaryExceptionRequiresForwardSecrecy") is False):
-                self.add_finding(
-                    "LOW", f"Forward Secrecy Not Required for {domain}",
-                    f"The ATS exception for {scope} accepts cipher suites without "
-                    f"forward secrecy.",
-                    owasp_category=owasp,
-                )
-
-    def _check_url_schemes(self, info: Dict[str, Any], metadata: Dict[str, Any]) -> None:
-        schemes: List[str] = []
-        url_types = info.get("CFBundleURLTypes")
-        for entry in url_types if isinstance(url_types, list) else []:
-            values = entry.get("CFBundleURLSchemes") if isinstance(entry, dict) else None
-            if isinstance(values, list):
-                schemes.extend(s for s in values if isinstance(s, str))
-        metadata["url_schemes"] = schemes
-        if schemes:
-            self.add_finding(
-                "INFO", "Custom URL Schemes Registered",
-                f"The app handles these URL schemes: {', '.join(schemes)}. Any app "
-                f"can register the same scheme and any website can invoke it.",
-                owasp_category="M1: Improper Platform Usage", cwe="CWE-939",
-                recommendation="Validate all URL parameters and never trigger "
-                               "sensitive actions from a URL alone; prefer Universal Links.",
-            )
-
-    def _check_permissions(self, info: Dict[str, Any], metadata: Dict[str, Any]) -> None:
-        permissions = metadata["permissions"]
-        if permissions:
-            self.add_finding(
-                "INFO", "Privacy-Sensitive Permissions Requested",
-                f"The app declares {len(permissions)} privacy usage description(s): "
-                f"{', '.join(permissions)}.",
-                owasp_category="M1: Improper Platform Usage",
-                recommendation="Request only the permissions the app needs, at the "
-                               "point of use.",
-            )
-
-    def _check_min_os(self, metadata: Dict[str, Any]) -> None:
-        version = metadata.get("min_os_version")
-        try:
-            parts = tuple(int(p) for p in str(version).split(".")[:2])
-        except ValueError:
-            return
-        if parts and parts < MIN_RECOMMENDED_IOS:
-            self.add_finding(
-                "LOW", "Supports Outdated iOS Versions",
-                f"MinimumOSVersion is {version}; older iOS releases no longer "
-                f"receive security updates.",
-                owasp_category="M1: Improper Platform Usage",
-                recommendation=f"Raise the deployment target to iOS "
-                               f"{MIN_RECOMMENDED_IOS[0]} or later where possible.",
-            )
-
-    def _check_file_sharing(self, info: Dict[str, Any]) -> None:
-        if info.get("UIFileSharingEnabled") is True:
-            in_place = info.get("LSSupportsOpeningDocumentsInPlace") is True
-            self.add_finding(
-                "LOW", "Documents Directory Exposed via File Sharing",
-                "UIFileSharingEnabled is true, so the Documents directory is readable "
-                "through Finder/the Files app" + (" and editable in place." if in_place else "."),
-                owasp_category="M2: Insecure Data Storage", cwe="CWE-200",
-                recommendation="Keep sensitive files out of Documents, or disable file sharing.",
-            )
 
     # -- signing ----------------------------------------------------------
     def _load_profile(self, archive: zipfile.ZipFile, app_dir: str) -> Optional[Dict[str, Any]]:
@@ -323,28 +151,14 @@ class IPAAnalyzer:
         end = data.find(b"</plist>", start)
         if start == -1 or end == -1:
             return None
-        profile = self._parse_plist(data[start:end + len(b"</plist>")])
+        profile = parse_plist(data[start:end + len(b"</plist>")])
         return profile if isinstance(profile, dict) else None
 
     def _check_signing(self, entitlements: Optional[Dict[str, Any]],
                        profile: Optional[Dict[str, Any]], metadata: Dict[str, Any]) -> None:
         entitlements = entitlements if isinstance(entitlements, dict) else {}
         metadata["entitlements"] = sorted(str(k) for k in entitlements)
-
-        if entitlements.get("get-task-allow") is True:
-            self.add_finding(
-                "HIGH", "Debugging Entitlement Enabled (get-task-allow)",
-                "The app is signed with get-task-allow, so debuggers can attach to it. "
-                "This marks a development build.",
-                owasp_category="M7: Client Code Quality", cwe="CWE-489",
-                recommendation="Sign release builds with a distribution profile.",
-            )
-        if entitlements.get("aps-environment") == "development":
-            self.add_finding(
-                "LOW", "Development Push Notification Environment",
-                "aps-environment is 'development'; release builds should use production.",
-                owasp_category="M7: Client Code Quality",
-            )
+        self.check_entitlements(entitlements)
 
         if profile is None:
             metadata["provisioning"] = None
@@ -488,11 +302,11 @@ class IPAAnalyzer:
         text = b"\n".join(strings).decode("ascii")
         seen = set()
         for hit in scan_text(text):
-            if (hit["match_type"] != "value" or hit["category"] not in BINARY_SECRET_CATEGORIES
+            if (hit["match_type"] != "value" or hit["category"] not in HIGH_CONFIDENCE_SECRET_CATEGORIES
                     or hit["category"] in seen):
                 continue
             seen.add(hit["category"])
-            self._add_secret(hit, "main executable")
+            self.add_secret(hit, "main executable")
 
     # -- bundle resources -------------------------------------------------
     def _check_resources(self, archive: zipfile.ZipFile, app_dir: str) -> None:
@@ -535,36 +349,5 @@ class IPAAnalyzer:
         data = self._read(archive, name, MAX_TEXT_BYTES)
         if data is None:
             return
-        parsed = None
-        if ext == ".plist":
-            parsed = self._parse_plist(data)
-        elif ext == ".json":
-            try:
-                parsed = json.loads(data)
-            except ValueError:
-                parsed = None
-        # Flatten structured files to `key = value` lines so key-based secret
-        # patterns match regardless of the file's quoting style.
-        text = "\n".join(_flatten(parsed)) if parsed is not None else None
-        if text is None:
-            text = data.decode("utf-8", errors="replace")
-
-        seen = set()
-        for hit in scan_text(text):
-            if hit["category"] in RESOURCE_SKIP_CATEGORIES or hit["category"] in seen:
-                continue
-            seen.add(hit["category"])
-            self._add_secret(hit, relative)
-
-    def _add_secret(self, hit: Dict[str, str], location: str) -> None:
-        if self._secret_findings >= MAX_SECRET_FINDINGS:
-            self._secret_truncated = True
-            return
-        self._secret_findings += 1
-        self.add_finding(
-            hit["severity"], f"Potential Hardcoded Secret ({hit['category']})",
-            f"{location}: {hit['excerpt']}",
-            owasp_category="M5: Insufficient Cryptography", cwe="CWE-798",
-            recommendation="Never ship secrets in the app bundle; fetch them from a "
-                           "backend or store them in the Keychain at runtime.",
-        )
+        for hit in secret_hits(data, ext):
+            self.add_secret(hit, relative)

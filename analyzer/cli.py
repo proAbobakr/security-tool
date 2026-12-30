@@ -7,13 +7,13 @@ import os
 from pathlib import Path
 import click
 from .core import AndroidAnalyzer
-from .ios import IPAAnalyzer
+from .ios import IPAAnalyzer, XcodeProjectAnalyzer
 from .owasp_checks import OWASPSecurityChecker
 from .reporter import Reporter
 
 
 @click.group()
-@click.version_option(version='1.2.0')
+@click.version_option(version='1.3.0')
 def main():
     """Mobile Security Analyzer - OWASP-based analysis for Android and iOS apps"""
     pass
@@ -23,6 +23,8 @@ def _static_results(file_path):
     """Run the static analyzer that matches the file type."""
     if file_path.lower().endswith('.ipa'):
         return IPAAnalyzer(file_path).analyze()
+    if os.path.isdir(file_path) or file_path.rstrip('/').endswith(('.xcodeproj', '.xcworkspace')):
+        return XcodeProjectAnalyzer(file_path).analyze()
 
     analyzer = AndroidAnalyzer(file_path)
     results = analyzer.analyze()
@@ -41,7 +43,11 @@ def _static_results(file_path):
 @click.option('--severity', '-s', type=click.Choice(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO']),
               default='INFO', help='Minimum severity level to report')
 def analyze(file_path, output, format, severity):
-    """Analyze an APK, AAR, JAR, or IPA file for security issues"""
+    """Analyze an APK, AAR, JAR, IPA, or Xcode project for security issues
+
+    FILE_PATH may be a file, an Xcode project directory, a .xcodeproj, or a
+    .xcworkspace.
+    """
 
     click.echo(f"Analyzing {file_path}...")
 
@@ -207,7 +213,7 @@ def info():
     """Display information about the analyzer"""
 
     click.echo("""
-Mobile Security Analyzer v1.2.0
+Mobile Security Analyzer v1.3.0
 
 Based on OWASP Mobile Top 10, MASVS, and the Mobile Application Security
 Testing Guide (MASTG).
@@ -219,6 +225,10 @@ Static analysis (analyze/batch) - IPA (iOS):
   App Transport Security, URL schemes, permissions, entitlements and
   provisioning, binary hardening (PIE, stack canaries, ARC, encryption),
   risky APIs, and hardcoded secrets in the bundle.
+
+Static analysis (analyze) - Xcode project (directory/.xcodeproj/.xcworkspace):
+  Release build settings, target Info.plist and entitlements, Swift Package
+  pins, and Swift/Objective-C source for insecure APIs and secrets.
 
 Dynamic analysis (dynamic) - live app on a device/emulator:
   Runtime crypto & TLS trust handling, insecure storage, WebView config,

@@ -78,7 +78,7 @@ def scan_text(text: str) -> List[Dict[str, str]]:
                 "category": name,
                 "severity": severity,
                 "match_type": "value",
-                "excerpt": _redact(m.group(0)),
+                "excerpt": redact(m.group(0)),
             })
 
     for name, pattern, severity in SENSITIVE_KEY_PATTERNS:
@@ -87,13 +87,13 @@ def scan_text(text: str) -> List[Dict[str, str]]:
                 "category": name,
                 "severity": severity,
                 "match_type": "key-value",
-                "excerpt": _redact(m.group(0)),
+                "excerpt": redact(m.group(0)),
             })
 
     return results
 
 
-def _redact(value: str, keep: int = 4) -> str:
+def redact(value: str, keep: int = 4) -> str:
     """Show only a prefix of a matched secret, masking the remainder."""
     value = value.replace("\n", " ").strip()
     if len(value) <= keep:

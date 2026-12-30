@@ -1,6 +1,6 @@
 # Mobile Security Analyzer
 
-A comprehensive OWASP-based security analysis tool for mobile applications. Performs **static analysis** of Android APK, AAR, and JAR files and iOS **IPA** files, and **dynamic (runtime) analysis** of a live Android app on a device/emulator, following the OWASP Mobile Top 10, MASVS, and the Mobile Application Security Testing Guide (MASTG).
+A comprehensive OWASP-based security analysis tool for mobile applications. Performs **static analysis** of Android APK, AAR, and JAR files, iOS **IPA** files, and **Xcode projects**, and **dynamic (runtime) analysis** of a live Android app on a device/emulator, following the OWASP Mobile Top 10, MASVS, and the Mobile Application Security Testing Guide (MASTG).
 
 > Intended for authorized assessment of applications you own or are explicitly permitted to test.
 
@@ -11,6 +11,7 @@ A comprehensive OWASP-based security analysis tool for mobile applications. Perf
 - **MASVS** compliance checking
 - **Static** analysis of **APK**, **AAR**, and **JAR** files
 - **Static** analysis of iOS **IPA** files: App Transport Security, entitlements, binary hardening, risky APIs, bundled secrets
+- **Static** analysis of **Xcode projects**: release build settings, target plists and entitlements, Swift packages, and Swift/Objective-C source
 - **Dynamic** (runtime) analysis of a live app: crypto & TLS trust handling, insecure storage, WebView config, and sensitive data in logs/network traffic
 - Detailed security findings with remediation recommendations
 
@@ -164,6 +165,25 @@ open myapp-report.html
 To analyze APKs on the same Mac as well, run `pip install -r requirements.txt` instead.
 
 Exporting an IPA from Xcode: **Product → Archive**, then in the Organizer choose **Distribute App → Custom → Development** (or Ad Hoc) and export. The `.ipa` is in the exported folder.
+
+### Xcode Project Static Analysis
+
+Point `analyze` at a project folder, a `.xcodeproj`, or a `.xcworkspace`. No Xcode or build step is needed, so it also runs in CI on Linux.
+
+```bash
+python -m analyzer.cli analyze ~/Code/MyApp                   # folder containing MyApp.xcodeproj
+python -m analyzer.cli analyze ~/Code/MyApp/MyApp.xcworkspace -f console -s MEDIUM
+```
+
+| Area | Checks |
+|------|--------|
+| **Release build settings** | `-no_pie`, `CLANG_ENABLE_OBJC_ARC = NO`, `-fno-stack-protector`, `DEBUG` in compilation conditions/preprocessor macros, `ENABLE_TESTABILITY = YES`, unoptimized builds. Settings are resolved the way Xcode layers them (project `.xcconfig` → project → target `.xcconfig` → target, with `#include` and `$(inherited)`), for each non-Debug configuration |
+| **App targets** | Each target's `Info.plist` (the file and any `INFOPLIST_KEY_*` settings) and its `CODE_SIGN_ENTITLEMENTS` file, with the same ATS, URL scheme, permission, file sharing, minimum iOS, and entitlement checks as IPA analysis |
+| **Swift packages** | Packages that track a branch, or are fetched over plain HTTP |
+| **Swift / Objective-C / C source** | Weak hashes and ciphers (MD5, SHA-1, DES, RC4, ECB), `rand()`, disabled TLS validation (AFNetworking/Alamofire flags, `URLCredential(trust:)` without `SecTrustEvaluateWithError`), secrets in `UserDefaults`, `kSecAttrAccessibleAlways*`, disabled file protection, logged credentials, `http://` URLs, `UIWebView`, WKWebView file URL access, SQL built by interpolation, general pasteboard |
+| **Secrets** | Hardcoded credentials in source (`let apiKey = "…"`) and in `.xcconfig`, `.plist`, `.json`, `.env`, and other config files. Values are redacted in reports |
+
+Source findings are grouped by rule, with `file:line` locations. Comment lines are skipped. The logging rule ignores words that only appear inside a message's text, and the SQL rule skips log calls, which keeps noise down. Dependency, vendored, and test folders (`Pods`, `Carthage`, `.build`, `SourcePackages`, `ThirdParty`, `Vendor`, `*Tests`) and test targets are skipped, so findings point at your own code.
 
 ### Gradle Integration
 
@@ -319,8 +339,11 @@ security-tool/
 │   ├── reporter.py           # Report generation (HTML/JSON/MD/console)
 │   ├── cli.py                # Command-line interface
 │   ├── ios/                  # iOS static analysis
+│   │   ├── checks.py         # checks shared by IPA and Xcode analysis
 │   │   ├── ipa.py            # IPA checks (plist, signing, binary, bundle)
-│   │   └── macho.py          # pure-Python Mach-O reader
+│   │   ├── macho.py          # pure-Python Mach-O reader
+│   │   ├── pbxproj.py        # project.pbxproj parser + build settings
+│   │   └── xcode.py          # Xcode project checks (settings, source)
 │   └── dynamic/              # Dynamic (runtime) analysis
 │       ├── runner.py         # Orchestrator -> unified findings
 │       ├── device.py         # adb wrapper
@@ -394,6 +417,11 @@ This tool provides automated security analysis based on OWASP guidelines. It sho
 - 💬 [Discussions](https://github.com/yourusername/security-tool/discussions)
 
 ## Changelog
+
+### Version 1.3.0
+- Xcode project analysis through `analyze` (folder, `.xcodeproj`, or `.xcworkspace`)
+- Release build settings resolved through `.xcconfig` layering and `$(inherited)`
+- Swift/Objective-C source rules, Swift package pinning checks, and secret scanning of config files
 
 ### Version 1.2.0
 - iOS IPA static analysis through `analyze` and `batch`

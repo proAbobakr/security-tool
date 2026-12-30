@@ -1,7 +1,8 @@
 """
-iOS static analysis: .ipa archives (Info.plist, entitlements, Mach-O binary).
+iOS static analysis: .ipa archives and Xcode projects.
 """
 
 from .ipa import IPAAnalyzer
+from .xcode import XcodeProjectAnalyzer
 
-__all__ = ["IPAAnalyzer"]
+__all__ = ["IPAAnalyzer", "XcodeProjectAnalyzer"]

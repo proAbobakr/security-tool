@@ -142,6 +142,7 @@ python -m analyzer.cli batch ./builds --pattern "*.ipa" -f json  # every IPA in 
 | **Signing** | `get-task-allow` (debuggable build) and development `aps-environment`, read from the binary's code signature or `embedded.mobileprovision`; provisioning type (development, ad-hoc, enterprise, App Store) |
 | **Binary** | PIE, stack canaries, ARC, FairPlay encryption (`cryptid`); weak hashes (`CC_MD5`, `CC_SHA1`), `rand()`, unsafe C functions, `NSLog`, `UIWebView`, `kSecAttrAccessibleAlways*` |
 | **Bundle** | Hardcoded secrets in plist/JSON/JS/config files and in unencrypted binary strings; bundled `.p12` keys and databases |
+| **OWASP controls** | Face ID/Touch ID not bound to a Keychain item (`LAContext` without `SecAccessControl`); insecure `NSKeyedUnarchiver` APIs; privacy manifest missing, undeclared required-reason APIs, tracking without domains; jailbreak detection, anti-debugging, App Attest |
 
 The analyzer reads the archive in memory and never extracts it, and it parses Mach-O binaries (thin or universal) with its own pure-Python reader, so it needs no Xcode tools. App Store downloads are FairPlay-encrypted: symbol checks still work, but string scanning of the binary is skipped. A development or ad-hoc build from your own pipeline gives the most complete results.
 
@@ -181,9 +182,34 @@ python -m analyzer.cli analyze ~/Code/MyApp/MyApp.xcworkspace -f console -s MEDI
 | **App targets** | Each target's `Info.plist` (the file and any `INFOPLIST_KEY_*` settings) and its `CODE_SIGN_ENTITLEMENTS` file, with the same ATS, URL scheme, permission, file sharing, minimum iOS, and entitlement checks as IPA analysis |
 | **Swift packages** | Packages that track a branch, or are fetched over plain HTTP |
 | **Swift / Objective-C / C source** | Weak hashes and ciphers (MD5, SHA-1, DES, RC4, ECB), `rand()`, disabled TLS validation (AFNetworking/Alamofire flags, `URLCredential(trust:)` without `SecTrustEvaluateWithError`), secrets in `UserDefaults`, `kSecAttrAccessibleAlways*`, disabled file protection, logged credentials, `http://` URLs, `UIWebView`, WKWebView file URL access, SQL built by interpolation, general pasteboard |
+| **OWASP controls** | Face ID/Touch ID without Keychain binding, `.biometryAny`; insecure deserialization; JavaScript and `NSPredicate` built by interpolation; deep-link entry points to review; privacy manifest and required-reason APIs; jailbreak detection, anti-debugging, App Attest |
 | **Secrets** | Hardcoded credentials in source (`let apiKey = "…"`) and in `.xcconfig`, `.plist`, `.json`, `.env`, and other config files. Values are redacted in reports |
 
 Source findings are grouped by rule, with `file:line` locations. Comment lines are skipped. The logging rule ignores words that only appear inside a message's text, and the SQL rule skips log calls, which keeps noise down. Dependency, vendored, and test folders (`Pods`, `Carthage`, `.build`, `SourcePackages`, `ThirdParty`, `Vendor`, `*Tests`) and test targets are skipped, so findings point at your own code.
+
+### OWASP Classification and Summary
+
+Every finding is labeled with its **OWASP Mobile Top 10 (2024)** category and **MASVS v2** group (for example `M5: Insecure Communication` / `MASVS-NETWORK`). iOS checks set these labels directly. Android and dynamic findings still carry their original 2016 labels, which are mapped to 2024 automatically (the old label is kept in `owasp_2016` in JSON).
+
+Every report starts with a table covering all ten categories:
+
+| Status | Meaning |
+|--------|---------|
+| **FAIL** | At least one LOW-or-higher finding in this category |
+| **REVIEW** | Only informational findings (e.g. deep-link entry points to check by hand) |
+| **PASS** | The analyzer checks this category for this input type and found nothing |
+| **NOT CHECKED** | The analyzer has no checks for this category for this input type (e.g. supply chain for an IPA) |
+
+The table is computed from all findings, before `--severity` filtering, so a filtered report still shows the full picture. PASS only means the automated checks found nothing. It doesn't replace a manual MASVS assessment.
+
+New checks by area (iOS):
+
+| OWASP 2024 | MASVS | Checks |
+|------------|-------|--------|
+| M3: Insecure Authentication/Authorization | MASVS-AUTH | `LAContext.evaluatePolicy` used without a `SecAccessControl`-protected Keychain item; `.biometryAny` |
+| M4: Insufficient Input/Output Validation | MASVS-CODE, MASVS-PLATFORM | Insecure `NSKeyedUnarchiver` APIs; JavaScript/`NSPredicate` built by interpolation; deep-link handlers listed for review |
+| M6: Inadequate Privacy Controls | MASVS-PRIVACY | `PrivacyInfo.xcprivacy` missing; required-reason APIs (UserDefaults, file timestamps, boot time, disk space, keyboards) used but not declared or declared without a reason; tracking without domains or undeclared |
+| M7: Insufficient Binary Protections | MASVS-RESILIENCE | No jailbreak detection (LOW), no anti-debugging, no App Attest (INFO). Resilience controls matter most for high-risk apps (finance, health, identity) |
 
 ### Gradle Integration
 
@@ -417,6 +443,11 @@ This tool provides automated security analysis based on OWASP guidelines. It sho
 - 💬 [Discussions](https://github.com/yourusername/security-tool/discussions)
 
 ## Changelog
+
+### Version 1.4.0
+- Findings labeled with OWASP Mobile Top 10 (2024) and MASVS v2; older labels mapped automatically
+- OWASP summary table (FAIL / REVIEW / PASS / NOT CHECKED) in HTML, Markdown, console, and JSON reports
+- New iOS checks for authentication (biometrics), input validation, privacy manifests, and resilience
 
 ### Version 1.3.0
 - Xcode project analysis through `analyze` (folder, `.xcodeproj`, or `.xcworkspace`)

@@ -16,6 +16,7 @@ import zipfile
 from typing import Any, Dict, List, Optional
 
 from ..dynamic.patterns import scan_text
+from ..owasp import label
 from . import macho
 from .checks import (
     HIGH_CONFIDENCE_SECRET_CATEGORIES, TEXT_EXTENSIONS, IOSChecks, parse_plist,
@@ -41,10 +42,47 @@ LOGGING_SYMBOLS = {"_NSLog"}
 UIWEBVIEW_SYMBOLS = {"_OBJC_CLASS_$_UIWebView"}
 WEAK_KEYCHAIN_SYMBOLS = {"_kSecAttrAccessibleAlways", "_kSecAttrAccessibleAlwaysThisDeviceOnly"}
 
+LACONTEXT_SYMBOLS = {"_OBJC_CLASS_$_LAContext"}
+ACCESS_CONTROL_SYMBOLS = {"_SecAccessControlCreateWithFlags"}
+ANTI_DEBUG_SYMBOLS = {"_ptrace"}
+ATTESTATION_SYMBOLS = {"_OBJC_CLASS_$_DCAppAttestService", "_OBJC_CLASS_$_DCDevice"}
+
+# Imported symbols that put an app in each required-reason API category.
+REQUIRED_REASON_SYMBOLS = {
+    "NSPrivacyAccessedAPICategoryUserDefaults": {"_OBJC_CLASS_$_NSUserDefaults"},
+    "NSPrivacyAccessedAPICategoryFileTimestamp": {
+        "_stat", "_fstat", "_lstat", "_fstatat", "_getattrlist", "_getattrlistbulk",
+        "_NSFileCreationDate", "_NSFileModificationDate", "_NSURLCreationDateKey",
+        "_NSURLContentModificationDateKey",
+    },
+    "NSPrivacyAccessedAPICategorySystemBootTime": {"_mach_absolute_time"},
+    "NSPrivacyAccessedAPICategoryDiskSpace": {
+        "_statfs", "_fstatfs", "_statvfs", "_fstatvfs", "_NSFileSystemFreeSize",
+        "_NSFileSystemSize", "_NSURLVolumeAvailableCapacityKey",
+        "_NSURLVolumeAvailableCapacityForImportantUsageKey",
+        "_NSURLVolumeAvailableCapacityForOpportunisticUsageKey", "_NSURLVolumeTotalCapacityKey",
+    },
+}
+# Objective-C selectors for the same categories; only readable when unencrypted.
+REQUIRED_REASON_STRINGS = {
+    "NSPrivacyAccessedAPICategorySystemBootTime": (b"systemUptime",),
+    "NSPrivacyAccessedAPICategoryActiveKeyboards": (b"activeInputModes",),
+}
+JAILBREAK_MARKERS = (
+    b"/Applications/Cydia.app", b"cydia://", b"sileo://", b"/Library/MobileSubstrate",
+    b"/usr/sbin/sshd", b"/etc/apt", b"/private/var/lib/apt", b"/var/jb",
+    b"/usr/lib/libsubstitute", b"frida-server", b"/private/jailbreak",
+)
+DESERIALIZATION_SELECTORS = (
+    b"unarchiveObjectWithData:", b"unarchiveObjectWithFile:", b"unarchiveTopLevelObjectWithData:",
+)
+
 PROBE_SYMBOLS = (
     STACK_CANARY_SYMBOLS | ARC_SYMBOLS | SWIFT_SYMBOLS | set(WEAK_HASH_SYMBOLS)
     | INSECURE_RANDOM_SYMBOLS | BANNED_C_SYMBOLS | LOGGING_SYMBOLS
-    | UIWEBVIEW_SYMBOLS | WEAK_KEYCHAIN_SYMBOLS
+    | UIWEBVIEW_SYMBOLS | WEAK_KEYCHAIN_SYMBOLS | LACONTEXT_SYMBOLS
+    | ACCESS_CONTROL_SYMBOLS | ANTI_DEBUG_SYMBOLS | ATTESTATION_SYMBOLS
+    | set().union(*REQUIRED_REASON_SYMBOLS.values())
 )
 
 _APP_INFO_PLIST = re.compile(r"^Payload/[^/]+\.app/Info\.plist$")
@@ -80,6 +118,12 @@ class IPAAnalyzer(IOSChecks):
                             else (profile or {}).get("Entitlements"))
             self._check_signing(entitlements, profile, metadata)
             self._check_resources(archive, app_dir)
+
+            manifest = self._read(archive, app_dir + "PrivacyInfo.xcprivacy", MAX_PLIST_BYTES)
+            manifest = parse_plist(manifest) if manifest is not None else None
+            metadata["privacy_manifest"] = isinstance(manifest, dict)
+            self.check_privacy_manifest(manifest, self._required_reason_usage(target),
+                                        "NSUserTrackingUsageDescription" in info)
 
         self.finish_secrets()
 
@@ -180,7 +224,7 @@ class IPAAnalyzer(IOSChecks):
                 "INFO", "Enterprise Distribution Profile",
                 "The app is signed for in-house enterprise distribution and installs "
                 "on any device that trusts the certificate.",
-                owasp_category="M7: Client Code Quality",
+                owasp_category=label("M8"), masvs="MASVS-CODE",
             )
 
     # -- Mach-O binary ----------------------------------------------------
@@ -208,6 +252,7 @@ class IPAAnalyzer(IOSChecks):
         metadata["encrypted"] = target.cryptid == 1 if target.cryptid is not None else None
         self._check_hardening(target)
         self._check_symbols(target.symbols)
+        self._check_owasp_controls(target)
         if target.cryptid != 1:
             self._scan_binary_strings(target.data)
         return target
@@ -221,7 +266,7 @@ class IPAAnalyzer(IOSChecks):
                 "HIGH", "Binary Not Built as PIE",
                 "The executable lacks the MH_PIE flag, so ASLR cannot randomize its "
                 "load address.",
-                owasp_category="M7: Client Code Quality",
+                owasp_category=label("M7"), masvs="MASVS-CODE",
                 recommendation="Build with -fPIE / -pie (the Xcode default).",
             )
         if not symbols & STACK_CANARY_SYMBOLS:
@@ -229,7 +274,7 @@ class IPAAnalyzer(IOSChecks):
                 "LOW" if swift else "MEDIUM", "Stack Canaries Not Detected",
                 "No __stack_chk_guard/__stack_chk_fail symbols were found."
                 + (" Pure Swift code may legitimately omit them." if swift else ""),
-                owasp_category="M7: Client Code Quality", cwe="CWE-121",
+                owasp_category=label("M7"), masvs="MASVS-CODE", cwe="CWE-121",
                 recommendation="Compile C/Objective-C code with -fstack-protector-all.",
             )
         if not symbols & (ARC_SYMBOLS | SWIFT_SYMBOLS):
@@ -237,7 +282,7 @@ class IPAAnalyzer(IOSChecks):
                 "LOW", "Automatic Reference Counting Not Detected",
                 "No ARC runtime symbols were found; manual memory management is more "
                 "prone to use-after-free bugs.",
-                owasp_category="M7: Client Code Quality", cwe="CWE-416",
+                owasp_category=label("M7"), masvs="MASVS-CODE", cwe="CWE-416",
                 recommendation="Enable ARC (-fobjc-arc).",
             )
         if binary.cryptid == 0:
@@ -245,7 +290,7 @@ class IPAAnalyzer(IOSChecks):
                 "INFO", "Binary Not FairPlay-Encrypted",
                 "cryptid is 0. Expected for development and ad-hoc builds; App Store "
                 "builds are encrypted, and a decrypted copy is easier to reverse engineer.",
-                owasp_category="M9: Reverse Engineering",
+                owasp_category=label("M7"), masvs="MASVS-RESILIENCE",
             )
 
     def _check_symbols(self, symbols) -> None:
@@ -255,7 +300,7 @@ class IPAAnalyzer(IOSChecks):
                 "MEDIUM", "Weak Hash Algorithms Referenced",
                 f"The binary calls CommonCrypto {', '.join(weak)}. These are unsafe for "
                 f"passwords, signatures, or integrity checks.",
-                owasp_category="M5: Insufficient Cryptography", cwe="CWE-328",
+                owasp_category=label("M10"), masvs="MASVS-CRYPTO", cwe="CWE-328",
                 recommendation="Use SHA-256 or stronger; use a KDF for passwords.",
             )
         if symbols & INSECURE_RANDOM_SYMBOLS:
@@ -263,7 +308,7 @@ class IPAAnalyzer(IOSChecks):
                 "LOW", "Insecure Random Number Generator Referenced",
                 f"The binary uses {', '.join(sorted(s.lstrip('_') for s in symbols & INSECURE_RANDOM_SYMBOLS))}, "
                 f"which is predictable.",
-                owasp_category="M5: Insufficient Cryptography", cwe="CWE-338",
+                owasp_category=label("M10"), masvs="MASVS-CRYPTO", cwe="CWE-338",
                 recommendation="Use SecRandomCopyBytes for security-sensitive values.",
             )
         if symbols & BANNED_C_SYMBOLS:
@@ -271,7 +316,7 @@ class IPAAnalyzer(IOSChecks):
                 "LOW", "Unsafe C Functions Referenced",
                 f"The binary uses {', '.join(sorted(s.lstrip('_') for s in symbols & BANNED_C_SYMBOLS))}, "
                 f"which do no bounds checking.",
-                owasp_category="M7: Client Code Quality", cwe="CWE-676",
+                owasp_category=label("M4"), masvs="MASVS-CODE", cwe="CWE-676",
                 recommendation="Use bounded alternatives such as strlcpy and snprintf.",
             )
         if symbols & LOGGING_SYMBOLS:
@@ -279,13 +324,13 @@ class IPAAnalyzer(IOSChecks):
                 "INFO", "NSLog Usage Detected",
                 "NSLog output is persisted in the device log. Make sure no sensitive "
                 "data is logged in release builds.",
-                owasp_category="M7: Client Code Quality", cwe="CWE-532",
+                owasp_category=label("M9"), masvs="MASVS-STORAGE", cwe="CWE-532",
             )
         if symbols & UIWEBVIEW_SYMBOLS:
             self.add_finding(
                 "MEDIUM", "Deprecated UIWebView in Use",
                 "UIWebView is deprecated and lacks the security controls of WKWebView.",
-                owasp_category="M1: Improper Platform Usage",
+                owasp_category=label("M8"), masvs="MASVS-PLATFORM",
                 recommendation="Migrate to WKWebView.",
             )
         if symbols & WEAK_KEYCHAIN_SYMBOLS:
@@ -293,9 +338,39 @@ class IPAAnalyzer(IOSChecks):
                 "MEDIUM", "Keychain Items Accessible While Locked",
                 "kSecAttrAccessibleAlways* is referenced, making keychain items readable "
                 "even when the device is locked.",
-                owasp_category="M2: Insecure Data Storage", cwe="CWE-312",
+                owasp_category=label("M9"), masvs="MASVS-STORAGE", cwe="CWE-312",
                 recommendation="Use kSecAttrAccessibleWhenUnlockedThisDeviceOnly or stricter.",
             )
+
+    def _check_owasp_controls(self, binary: macho.MachOSlice) -> None:
+        """Authentication, input handling, and resilience controls."""
+        symbols, readable = binary.symbols, binary.cryptid != 1
+        if symbols & LACONTEXT_SYMBOLS and not symbols & ACCESS_CONTROL_SYMBOLS:
+            self.check_biometrics("")
+        if readable and any(sel in binary.data for sel in DESERIALIZATION_SELECTORS):
+            self.add_finding(
+                "MEDIUM", "Insecure Deserialization API Used",
+                "The binary calls a deprecated NSKeyedUnarchiver method that decodes any "
+                "class, so crafted archives can instantiate unexpected objects.",
+                owasp_category=label("M4"), masvs="MASVS-CODE", cwe="CWE-502",
+                recommendation="Use unarchivedObject(ofClass:from:) with NSSecureCoding classes.",
+            )
+        if readable:
+            jailbreak = any(marker in binary.data for marker in JAILBREAK_MARKERS)
+            anti_debug = bool(symbols & ANTI_DEBUG_SYMBOLS) or b"ptrace\x00" in binary.data
+        else:
+            jailbreak = anti_debug = None
+        self.check_resilience(jailbreak, anti_debug, bool(symbols & ATTESTATION_SYMBOLS))
+
+    @staticmethod
+    def _required_reason_usage(binary: Optional[macho.MachOSlice]) -> set:
+        if binary is None:
+            return set()
+        used = {cat for cat, names in REQUIRED_REASON_SYMBOLS.items() if binary.symbols & names}
+        if binary.cryptid != 1:
+            used |= {cat for cat, markers in REQUIRED_REASON_STRINGS.items()
+                     if any(m in binary.data for m in markers)}
+        return used
 
     def _scan_binary_strings(self, data: bytes) -> None:
         strings = re.findall(rb"[\x20-\x7e]{12,}", data[:MAX_BINARY_SCAN_BYTES])
@@ -333,7 +408,7 @@ class IPAAnalyzer(IOSChecks):
                 "MEDIUM", "PKCS#12 Key Bundle Shipped in App",
                 f"Bundled key containers: {', '.join(key_bundles)}. Anything in the app "
                 f"bundle can be extracted by anyone with the IPA.",
-                owasp_category="M5: Insufficient Cryptography", cwe="CWE-798",
+                owasp_category=label("M1"), masvs="MASVS-CRYPTO", cwe="CWE-798",
                 recommendation="Do not ship private keys; provision them at runtime "
                                "into the Keychain.",
             )
@@ -342,7 +417,7 @@ class IPAAnalyzer(IOSChecks):
                 "LOW", "Database Files Bundled",
                 f"Bundled databases: {', '.join(databases)}. Verify they hold no "
                 f"sensitive seed data.",
-                owasp_category="M2: Insecure Data Storage",
+                owasp_category=label("M9"), masvs="MASVS-STORAGE",
             )
 
     def _scan_resource(self, archive: zipfile.ZipFile, name: str, relative: str, ext: str) -> None:

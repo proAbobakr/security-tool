@@ -5,7 +5,7 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setup(
     name="android-security-analyzer",
-    version="1.3.0",
+    version="1.4.0",
     author="Security Tool Team",
     description="OWASP-based security analysis for Android (APK, AAR, JAR) and iOS (IPA, Xcode) apps",
     long_description=long_description,

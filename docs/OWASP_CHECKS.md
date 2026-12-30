@@ -1,5 +1,7 @@
 # OWASP Security Checks Reference
 
+> **Note:** This page describes the Android checks using the 2016 OWASP Mobile Top 10 names. Reports now label every finding with the **2024 Top 10** and **MASVS v2** (see "OWASP Classification and Summary" in the README). The 2016 to 2024 mapping is in `analyzer/owasp.py`: for example 2016 M2 Insecure Data Storage → 2024 M9, 2016 M3 Insecure Communication → 2024 M5, 2016 M5 Insufficient Cryptography → 2024 M10, and hardcoded credentials (CWE-798) → 2024 M1 Improper Credential Usage.
+
 This document details all security checks performed by the Android Security Analyzer, based on the OWASP Mobile Top 10 and MASVS (Mobile Application Security Verification Standard).
 
 ## OWASP Mobile Top 10 Coverage

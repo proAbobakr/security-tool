@@ -9,11 +9,12 @@ import click
 from .core import AndroidAnalyzer
 from .ios import IPAAnalyzer, XcodeProjectAnalyzer
 from .owasp_checks import OWASPSecurityChecker
+from .owasp import annotate
 from .reporter import Reporter
 
 
 @click.group()
-@click.version_option(version='1.3.0')
+@click.version_option(version='1.4.0')
 def main():
     """Mobile Security Analyzer - OWASP-based analysis for Android and iOS apps"""
     pass
@@ -109,6 +110,9 @@ def batch(directory, pattern, output_dir, format):
 
 def _render_and_exit(results, output, fmt, severity):
     """Filter by severity, render in the requested format, and set exit code."""
+    # Classify and summarize before filtering, so the OWASP table reflects every
+    # finding rather than only those at or above the chosen severity.
+    annotate(results)
     severity_order = {'INFO': 0, 'LOW': 1, 'MEDIUM': 2, 'HIGH': 3, 'CRITICAL': 4}
     min_severity = severity_order[severity]
     results['findings'] = [
@@ -213,7 +217,7 @@ def info():
     """Display information about the analyzer"""
 
     click.echo("""
-Mobile Security Analyzer v1.3.0
+Mobile Security Analyzer v1.4.0
 
 Based on OWASP Mobile Top 10, MASVS, and the Mobile Application Security
 Testing Guide (MASTG).

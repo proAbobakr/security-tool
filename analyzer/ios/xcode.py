@@ -20,9 +20,10 @@ from collections import namedtuple
 from typing import Any, Dict, List, Optional
 
 from ..dynamic.patterns import redact, scan_text
+from ..owasp import label
 from .checks import (
-    HIGH_CONFIDENCE_SECRET_CATEGORIES, TEXT_EXTENSIONS, IOSChecks, parse_plist,
-    secret_hits, usage_permissions,
+    HIGH_CONFIDENCE_SECRET_CATEGORIES, REQUIRED_REASON_CATEGORIES, TEXT_EXTENSIONS, IOSChecks,
+    parse_plist, secret_hits, usage_permissions,
 )
 from .pbxproj import XcodeProject, as_text, as_tokens, expand
 
@@ -46,13 +47,19 @@ EXCLUDED_DIR_SUFFIXES = (
 APP_PRODUCT_MARKERS = ("application", "app-extension", "extensionkit-extension", "watchkit")
 TEST_PRODUCT_MARKERS = ("unit-test", "ui-testing")
 
-M1 = "M1: Improper Platform Usage"
-M2 = "M2: Insecure Data Storage"
-M3 = "M3: Insecure Communication"
-M5 = "M5: Insufficient Cryptography"
-M7 = "M7: Client Code Quality"
-M9 = "M9: Reverse Engineering"
-M10 = "M10: Extraneous Functionality"
+# (OWASP Mobile Top 10 2024 category, MASVS v2 group) pairs used by the rules.
+CRYPTO = ("M10", "MASVS-CRYPTO")
+NETWORK = ("M5", "MASVS-NETWORK")
+STORAGE = ("M9", "MASVS-STORAGE")
+INPUT = ("M4", "MASVS-CODE")
+PLATFORM = ("M8", "MASVS-PLATFORM")
+PRIVACY_PLATFORM = ("M6", "MASVS-PLATFORM")
+HARDENING = ("M7", "MASVS-CODE")
+OBFUSCATION = ("M7", "MASVS-RESILIENCE")
+MISCONFIG = ("M8", "MASVS-CODE")
+DEBUGGABLE = ("M8", "MASVS-RESILIENCE")
+AUTH = ("M3", "MASVS-AUTH")
+DEEP_LINK = ("M4", "MASVS-PLATFORM")
 
 # code_only rules match against the line with string-literal text removed
 # (interpolations kept), so words inside messages don't count; exclude skips
@@ -67,64 +74,111 @@ _INTERPOLATION = re.compile(r"\\\(([^)]*)\)")
 
 SOURCE_RULES = [
     Rule("weak_hash", re.compile(r"\bCC_(?:MD2|MD4|MD5|SHA1)\s*\(|\bInsecure\.(?:MD5|SHA1)\b"),
-         "MEDIUM", "Weak Hash Algorithm Used", M5, "CWE-328",
+         "MEDIUM", "Weak Hash Algorithm Used", CRYPTO, "CWE-328",
          "Use SHA-256 or stronger (CryptoKit SHA256); use a key-derivation function for passwords."),
     Rule("weak_cipher", re.compile(r"\bkCCAlgorithm(?:DES|3DES|RC4|RC2|Blowfish|CAST)\b|\bkCCOptionECBMode\b"),
-         "HIGH", "Weak Cipher or ECB Mode Used", M5, "CWE-327",
+         "HIGH", "Weak Cipher or ECB Mode Used", CRYPTO, "CWE-327",
          "Use AES-GCM (CryptoKit AES.GCM) or ChaChaPoly."),
     Rule("insecure_random", re.compile(r"(?<![\w.])(?:s?rand|s?random|drand48)\s*\("),
-         "LOW", "Insecure Random Number Generator Used", M5, "CWE-338",
+         "LOW", "Insecure Random Number Generator Used", CRYPTO, "CWE-338",
          "Use SecRandomCopyBytes or SystemRandomNumberGenerator for security-sensitive values."),
     Rule("tls_disabled", re.compile(
         r"allowsAnyHTTPSCertificate|allowInvalidCertificates\s*=\s*(?:YES|true)"
         r"|validatesDomainName\s*=\s*(?:NO|false)|kCFStreamSSLValidatesCertificateChain"
         r"|\bDisabled(?:Trust)?Evaluator\b|\.disableEvaluation\b"),
-         "HIGH", "TLS Certificate Validation Disabled", M3, "CWE-295",
+         "HIGH", "TLS Certificate Validation Disabled", NETWORK, "CWE-295",
          "Keep the system's default trust evaluation. For pinning, evaluate the trust "
          "(SecTrustEvaluateWithError) before comparing keys."),
     Rule("userdefaults_secret", re.compile(r"(?i)\b(?:NS)?UserDefaults\b.*(?:" + _SENSITIVE + ")"),
-         "MEDIUM", "Sensitive Data in UserDefaults", M2, "CWE-312",
+         "MEDIUM", "Sensitive Data in UserDefaults", STORAGE, "CWE-312",
          "UserDefaults is an unencrypted plist; store secrets in the Keychain."),
     Rule("keychain_always", re.compile(r"\bkSecAttrAccessibleAlways(?:ThisDeviceOnly)?\b"),
-         "MEDIUM", "Keychain Items Accessible While Locked", M2, "CWE-312",
+         "MEDIUM", "Keychain Items Accessible While Locked", STORAGE, "CWE-312",
          "Use kSecAttrAccessibleWhenUnlockedThisDeviceOnly or stricter."),
     Rule("no_file_protection", re.compile(
         r"\bNSFileProtectionNone\b|\.noFileProtection\b|FileProtectionType\.none\b"
         r"|\bNSDataWritingFileProtectionNone\b"),
-         "MEDIUM", "File Protection Disabled", M2, "CWE-311",
+         "MEDIUM", "File Protection Disabled", STORAGE, "CWE-311",
          "Write sensitive files with .completeFileProtection."),
     Rule("sensitive_log", re.compile(
         r"(?i)\b(?:print|debugPrint|NSLog|os_log|logger\.\w+|log\.\w+)\s*\(.*(?:" + _SENSITIVE + ")"),
-         "MEDIUM", "Sensitive Data Logged", M7, "CWE-532",
+         "MEDIUM", "Sensitive Data Logged", STORAGE, "CWE-532",
          "Never log credentials or tokens; device logs can be read off the device.",
          code_only=True),
     Rule("cleartext_url", re.compile(
         r'"http://(?!localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|www\.w3\.org|schemas\.'
         r'|ns\.adobe\.com|www\.apple\.com/DTDs)[^"\s]+'),
-         "LOW", "Cleartext HTTP URL in Source", M3, "CWE-319", "Use HTTPS."),
+         "LOW", "Cleartext HTTP URL in Source", NETWORK, "CWE-319", "Use HTTPS."),
     Rule("uiwebview", re.compile(r"\bUIWebView\b"),
-         "MEDIUM", "Deprecated UIWebView in Use", M1, None, "Migrate to WKWebView."),
+         "MEDIUM", "Deprecated UIWebView in Use", PLATFORM, None, "Migrate to WKWebView."),
     Rule("webview_file_access", re.compile(r"allow(?:File|Universal)AccessFromFileURLs"),
-         "MEDIUM", "WKWebView File URL Access Enabled", M1, "CWE-200",
+         "MEDIUM", "WKWebView File URL Access Enabled", PLATFORM, "CWE-200",
          "Do not let web content loaded from file URLs read other local files."),
     Rule("sql_injection", re.compile(
         r'(?i)"(?:SELECT\b[^"]*\bFROM|INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM'
         r'|REPLACE\s+INTO)\b[^"]*(?:\\\(|%@|%s|"\s*\+)'),
-         "MEDIUM", "SQL Query Built with String Interpolation", M7, "CWE-89",
+         "MEDIUM", "SQL Query Built with String Interpolation", INPUT, "CWE-89",
          "Use parameterized statements (sqlite3_bind_* or your ORM's bindings).",
          exclude=_LOG_CALL),
+    Rule("biometry_any", re.compile(r"\.biometryAny\b|kSecAccessControl(?:BiometryAny|TouchIDAny)\b"),
+         "LOW", "Biometric Keychain Item Accepts New Enrollments", AUTH, "CWE-287",
+         "Use .biometryCurrentSet so enrolling a new face or fingerprint invalidates the item."),
+    Rule("insecure_deserialization", re.compile(
+        r"\bunarchiveObject\s*\(\s*with|\bunarchiveObjectWith(?:Data|File)\b"
+        r"|\bunarchiveTopLevelObjectWithData\b|requiresSecureCoding\s*=\s*(?:false|NO)\b"),
+         "MEDIUM", "Insecure Deserialization", INPUT, "CWE-502",
+         "Use unarchivedObject(ofClass:from:) with NSSecureCoding classes."),
+    Rule("js_injection", re.compile(
+        r'evaluateJavaScript\s*\(\s*"[^"]*\\\(|(?:stringByEvaluatingJavaScriptFromString|evaluateJavaScript):'
+        r'\s*\[NSString\s+stringWithFormat'),
+         "MEDIUM", "JavaScript Built with String Interpolation", INPUT, "CWE-79",
+         "Pass data to web content with callAsyncJavaScript(_:arguments:) or JSON-encode it."),
+    Rule("predicate_injection", re.compile(
+        r'NSPredicate\s*\(\s*format\s*:\s*"[^"]*\\\(|predicateWithFormat:\s*\[NSString\s+stringWithFormat'),
+         "MEDIUM", "NSPredicate Built with String Interpolation", INPUT, "CWE-943",
+         "Pass values as format arguments (%@, %K) instead of interpolating them."),
+    Rule("deep_link_handler", re.compile(
+        r"func\s+application\s*\(.*\bopen\s+url\s*:|\.onOpenURL\s*[({]|openURLContexts"
+        r"|func\s+application\s*\(.*\bcontinue\s+userActivity\s*:|\)\s*\w+\s+openURL:\s*\(NSURL"
+        r"|continueUserActivity:"),
+         "INFO", "Deep Link Entry Points", DEEP_LINK, "CWE-939",
+         "Validate the scheme, host, path, and every parameter in each handler, and never "
+         "perform a sensitive action from a link without user confirmation."),
     Rule("pasteboard", re.compile(r"\bUIPasteboard\.general\b|\[UIPasteboard generalPasteboard\]"),
-         "INFO", "General Pasteboard Used", M2, "CWE-200",
+         "INFO", "General Pasteboard Used", PRIVACY_PLATFORM, "CWE-200",
          "Keep sensitive data off the general pasteboard, or set localOnly and an expiration."),
 ]
 
 TRUST_RULE = Rule(
     "trust_without_evaluation", None, "HIGH", "Server Trust Accepted Without Evaluation",
-    M3, "CWE-295",
+    NETWORK, "CWE-295",
     "Call SecTrustEvaluateWithError (or use performDefaultHandling) before creating "
     "URLCredential(trust:).")
 _TRUST_CREDENTIAL = re.compile(r"URLCredential\s*\(\s*trust\s*:|credentialForTrust\s*:")
 _TRUST_EVALUATION = re.compile(r"SecTrustEvaluate|performDefaultHandling")
+
+# Project-wide signals: whether a control or API appears anywhere in the code.
+SIGNALS = {
+    "jailbreak": re.compile(r"(?i)cydia://|/Applications/Cydia\.app|sileo://|MobileSubstrate"
+                            r"|IOSSecuritySuite|jailbr[eo]"),
+    "anti_debug": re.compile(r"\bptrace\b|PT_DENY_ATTACH|P_TRACED|amIDebugged|isDebuggerAttached"),
+    "attestation": re.compile(r"\bDCAppAttestService\b|\bDCDevice\b"),
+    "lacontext": re.compile(r"\bevaluatePolicy\b"),
+    "access_control": re.compile(r"\bSecAccessControlCreateWithFlags\b|\.biometryCurrentSet\b"
+                                 r"|\.biometryAny\b|\.userPresence\b|\bkSecAccessControl"),
+    "NSPrivacyAccessedAPICategoryUserDefaults": re.compile(r"\b(?:NS)?UserDefaults\b|@AppStorage\b"),
+    "NSPrivacyAccessedAPICategoryFileTimestamp": re.compile(
+        r"\b(?:creationDate|modificationDate|contentModificationDate(?:Key)?|creationDateKey"
+        r"|fileModificationDate|NSFileCreationDate|NSFileModificationDate)\b"
+        r"|\b[fl]?stat\s*\(|\bgetattrlist(?:bulk)?\s*\("),
+    "NSPrivacyAccessedAPICategorySystemBootTime": re.compile(r"\bsystemUptime\b|\bmach_absolute_time\s*\("),
+    "NSPrivacyAccessedAPICategoryDiskSpace": re.compile(
+        r"\bvolume(?:Available|Total)Capacity\w*|\bNSFileSystem(?:Free)?Size\b|\.systemFreeSize\b"
+        r"|\.systemSize\b|\bf?statv?fs\s*\("),
+    "NSPrivacyAccessedAPICategoryActiveKeyboards": re.compile(r"\bactiveInputModes\b"),
+}
+MAX_SIGNAL_LOCATIONS = 5
+PRIVACY_MANIFEST = "PrivacyInfo.xcprivacy"
 
 _SECRET_LITERAL = re.compile(
     r"(?i)\b(\w*(?:password|passwd|secret|api_?key|access_?token|auth_?token|private_?key)\w*)"
@@ -135,17 +189,17 @@ _REVERSE_DNS = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+")
 _SECRET_PREFILTER = ("AKIA", "AIza", "eyJ", "PRIVATE KEY")
 
 SETTING_RULES = {
-    "pie_disabled": ("HIGH", "PIE Disabled in Linker Flags", M7, None,
+    "pie_disabled": ("HIGH", "PIE Disabled in Linker Flags", HARDENING, None,
                      "Remove -no_pie so the app can use ASLR."),
-    "arc_disabled": ("MEDIUM", "ARC Disabled", M7, "CWE-416",
+    "arc_disabled": ("MEDIUM", "ARC Disabled", HARDENING, "CWE-416",
                      "Set CLANG_ENABLE_OBJC_ARC = YES."),
-    "stack_protector_disabled": ("MEDIUM", "Stack Protection Disabled", M7, "CWE-121",
+    "stack_protector_disabled": ("MEDIUM", "Stack Protection Disabled", HARDENING, "CWE-121",
                                  "Remove -fno-stack-protector from compiler flags."),
-    "debug_flag": ("MEDIUM", "DEBUG Compilation Flag in Release Configuration", M10, "CWE-489",
+    "debug_flag": ("MEDIUM", "DEBUG Compilation Flag in Release Configuration", MISCONFIG, "CWE-489",
                    "Remove DEBUG from release flags; otherwise #if DEBUG code ships to users."),
-    "testability": ("LOW", "Testability Enabled in Release Configuration", M10, None,
+    "testability": ("LOW", "Testability Enabled in Release Configuration", DEBUGGABLE, None,
                     "Set ENABLE_TESTABILITY = NO for release builds."),
-    "unoptimized": ("LOW", "Release Configuration Built Without Optimization", M9, None,
+    "unoptimized": ("LOW", "Release Configuration Built Without Optimization", OBFUSCATION, None,
                     "Unoptimized release builds suggest a debug build is shipped; enable optimization."),
 }
 
@@ -201,6 +255,8 @@ class XcodeProjectAnalyzer(IOSChecks):
         self.path = os.path.abspath(path.rstrip(os.sep))
         self._init_checks()
         self._seen_secrets = set()
+        self._signals: Dict[str, List[str]] = {}
+        self._manifests: List[Dict[str, Any]] = []
 
     def analyze(self) -> Dict[str, Any]:
         if self.path.endswith((".xcodeproj", ".xcworkspace")):
@@ -232,12 +288,15 @@ class XcodeProjectAnalyzer(IOSChecks):
         for rule_id, contexts in setting_hits.items():
             severity, title, owasp, cwe, recommendation = SETTING_RULES[rule_id]
             self.add_finding(severity, title, "Affected build configurations: " + ", ".join(contexts) + ".",
-                             owasp_category=owasp, cwe=cwe, recommendation=recommendation)
+                             owasp_category=label(owasp[0]), masvs=owasp[1], cwe=cwe,
+                             recommendation=recommendation)
 
         total_bytes = self._scan_tree(root, metadata)
+        apps = [t for t in metadata["targets"] if t.get("is_app")]
+        if apps:
+            self._check_app_controls(metadata)
         self.finish_secrets()
 
-        apps = [t for t in metadata["targets"] if t.get("is_app")]
         primary = apps[0] if apps else (metadata["targets"][0] if metadata["targets"] else {})
         versions = [t["deployment_target"] for t in apps if _version_key(t.get("deployment_target"))]
         metadata.update({
@@ -362,7 +421,7 @@ class XcodeProjectAnalyzer(IOSChecks):
                 "LOW", "Swift Package Tracks a Branch",
                 "These packages follow a branch, so any new commit is pulled into the "
                 "next build unreviewed: " + ", ".join(branch_pinned) + ".",
-                owasp_category=M7, cwe="CWE-1357",
+                owasp_category=label("M2"), masvs="MASVS-CODE", cwe="CWE-1357",
                 recommendation="Pin packages to a version or exact revision.",
             )
         if cleartext:
@@ -370,7 +429,7 @@ class XcodeProjectAnalyzer(IOSChecks):
                 "MEDIUM", "Swift Package Fetched over HTTP",
                 "These package URLs use cleartext HTTP and can be tampered with in "
                 "transit: " + ", ".join(cleartext) + ".",
-                owasp_category=M3, cwe="CWE-494",
+                owasp_category=label("M2"), masvs="MASVS-CODE", cwe="CWE-494",
                 recommendation="Use HTTPS or SSH repository URLs.",
             )
 
@@ -384,6 +443,11 @@ class XcodeProjectAnalyzer(IOSChecks):
             for filename in sorted(filenames):
                 full = os.path.join(dirpath, filename)
                 if os.path.islink(full):
+                    continue
+                if filename == PRIVACY_MANIFEST:
+                    manifest = self._load_plist(full)
+                    if isinstance(manifest, dict):
+                        self._manifests.append({"path": os.path.relpath(full, root), "data": manifest})
                     continue
                 ext = os.path.splitext(filename.lower())[1]
                 is_env = filename == ".env" or filename.startswith(".env.")
@@ -421,7 +485,7 @@ class XcodeProjectAnalyzer(IOSChecks):
             more = f", and {len(found) - MAX_LOCATIONS_SHOWN} more" if len(found) > MAX_LOCATIONS_SHOWN else ""
             self.add_finding(rule.severity, rule.title,
                              f"Found {len(found)} occurrence(s): {shown}{more}.",
-                             owasp_category=rule.owasp, cwe=rule.cwe,
+                             owasp_category=label(rule.owasp[0]), masvs=rule.owasp[1], cwe=rule.cwe,
                              recommendation=rule.recommendation)
 
         metadata.update({"files_scanned": scanned, "files_skipped_too_large": skipped_large,
@@ -444,11 +508,41 @@ class XcodeProjectAnalyzer(IOSChecks):
                     locations.setdefault(rule.id, []).append(f"{relative}:{number}")
             for hit in self._source_secrets(line):
                 self._add_secret_once(hit, relative, f"{relative}:{number}")
+            for name, pattern in SIGNALS.items():
+                if pattern.search(line):
+                    found = self._signals.setdefault(name, [])
+                    if len(found) < MAX_SIGNAL_LOCATIONS:
+                        found.append(f"{relative}:{number}")
 
         credential = _TRUST_CREDENTIAL.search(text)
         if credential and not _TRUST_EVALUATION.search(text):
             number = text.count("\n", 0, credential.start()) + 1
             locations.setdefault(TRUST_RULE.id, []).append(f"{relative}:{number}")
+
+    def _check_app_controls(self, metadata: Dict[str, Any]) -> None:
+        """Project-wide privacy, authentication, and resilience checks."""
+        signals = self._signals
+        used = {cat for cat in REQUIRED_REASON_CATEGORIES if cat in signals}
+        metadata["privacy_manifests"] = [m["path"] for m in self._manifests]
+        self.check_privacy_manifest(self._merged_manifest(), used,
+                                    "NSUserTrackingUsageDescription" in metadata["permissions"])
+        if "lacontext" in signals and "access_control" not in signals:
+            self.check_biometrics(" Used at: " + ", ".join(signals["lacontext"]) + ".")
+        self.check_resilience("jailbreak" in signals, "anti_debug" in signals,
+                              "attestation" in signals)
+
+    def _merged_manifest(self) -> Optional[Dict[str, Any]]:
+        """Combine the project's privacy manifests (one per target is common)."""
+        if not self._manifests:
+            return None
+        merged: Dict[str, Any] = {"NSPrivacyAccessedAPITypes": [], "NSPrivacyTrackingDomains": []}
+        for manifest in (m["data"] for m in self._manifests):
+            for key in ("NSPrivacyAccessedAPITypes", "NSPrivacyTrackingDomains"):
+                if isinstance(manifest.get(key), list):
+                    merged[key].extend(manifest[key])
+            if manifest.get("NSPrivacyTracking") is True:
+                merged["NSPrivacyTracking"] = True
+        return merged
 
     @staticmethod
     def _source_secrets(line: str) -> List[Dict[str, str]]:

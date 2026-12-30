@@ -7,15 +7,30 @@ import os
 from pathlib import Path
 import click
 from .core import AndroidAnalyzer
+from .ios import IPAAnalyzer
 from .owasp_checks import OWASPSecurityChecker
 from .reporter import Reporter
 
 
 @click.group()
-@click.version_option(version='1.1.0')
+@click.version_option(version='1.2.0')
 def main():
-    """Android Security Analyzer - OWASP-based static & dynamic analysis for Android apps"""
+    """Mobile Security Analyzer - OWASP-based analysis for Android and iOS apps"""
     pass
+
+
+def _static_results(file_path):
+    """Run the static analyzer that matches the file type."""
+    if file_path.lower().endswith('.ipa'):
+        return IPAAnalyzer(file_path).analyze()
+
+    analyzer = AndroidAnalyzer(file_path)
+    results = analyzer.analyze()
+    if analyzer.file_type == 'APK' and analyzer.apk:
+        click.echo("Running OWASP security checks...")
+        OWASPSecurityChecker(analyzer).run_all_checks()
+        results['findings'] = analyzer.findings
+    return results
 
 
 @main.command()
@@ -26,66 +41,17 @@ def main():
 @click.option('--severity', '-s', type=click.Choice(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO']),
               default='INFO', help='Minimum severity level to report')
 def analyze(file_path, output, format, severity):
-    """Analyze an APK, AAR, or JAR file for security issues"""
+    """Analyze an APK, AAR, JAR, or IPA file for security issues"""
 
     click.echo(f"Analyzing {file_path}...")
 
     try:
-        # Initialize analyzer
-        analyzer = AndroidAnalyzer(file_path)
-
-        # Run basic analysis
-        results = analyzer.analyze()
-
-        # Run OWASP security checks (for APK files)
-        if analyzer.file_type == 'APK' and analyzer.apk:
-            click.echo("Running OWASP security checks...")
-            checker = OWASPSecurityChecker(analyzer)
-            checker.run_all_checks()
-            results['findings'] = analyzer.findings
-
-        # Filter by severity
-        severity_order = {'INFO': 0, 'LOW': 1, 'MEDIUM': 2, 'HIGH': 3, 'CRITICAL': 4}
-        min_severity = severity_order[severity]
-
-        results['findings'] = [
-            f for f in results.get('findings', [])
-            if severity_order.get(f.get('severity', 'INFO'), 0) >= min_severity
-        ]
-
-        # Generate report
-        reporter = Reporter(results)
-
-        if format == 'console':
-            reporter.print_console()
-        else:
-            if format == 'html':
-                reporter.generate_html(output)
-            elif format == 'json':
-                reporter.generate_json(output)
-            elif format == 'markdown':
-                reporter.generate_markdown(output)
-
-            click.echo(f"\nReport saved to: {output}")
-
-        # Summary
-        total_findings = len(results.get('findings', []))
-        click.echo(f"\nTotal findings: {total_findings}")
-
-        # Exit with error code if high/critical findings
-        critical_count = sum(1 for f in results.get('findings', []) if f.get('severity') == 'CRITICAL')
-        high_count = sum(1 for f in results.get('findings', []) if f.get('severity') == 'HIGH')
-
-        if critical_count > 0:
-            click.echo(f"⚠️  {critical_count} CRITICAL issues found!")
-            sys.exit(2)
-        elif high_count > 0:
-            click.echo(f"⚠️  {high_count} HIGH severity issues found!")
-            sys.exit(1)
-
+        results = _static_results(file_path)
     except Exception as e:
         click.echo(f"Error: {str(e)}", err=True)
         sys.exit(1)
+
+    _render_and_exit(results, output, format, severity)
 
 
 @main.command()
@@ -113,13 +79,7 @@ def batch(directory, pattern, output_dir, format):
         click.echo(f"\n[{i}/{len(files)}] Analyzing {os.path.basename(file_path)}...")
 
         try:
-            analyzer = AndroidAnalyzer(file_path)
-            results = analyzer.analyze()
-
-            if analyzer.file_type == 'APK' and analyzer.apk:
-                checker = OWASPSecurityChecker(analyzer)
-                checker.run_all_checks()
-                results['findings'] = analyzer.findings
+            results = _static_results(file_path)
 
             # Generate report
             reporter = Reporter(results)
@@ -247,13 +207,18 @@ def info():
     """Display information about the analyzer"""
 
     click.echo("""
-Android Security Analyzer v1.1.0
+Mobile Security Analyzer v1.2.0
 
 Based on OWASP Mobile Top 10, MASVS, and the Mobile Application Security
 Testing Guide (MASTG).
 
 Static analysis (analyze/batch) - APK, AAR, JAR:
   Manifest, permissions, components, crypto strings, secrets, obfuscation.
+
+Static analysis (analyze/batch) - IPA (iOS):
+  App Transport Security, URL schemes, permissions, entitlements and
+  provisioning, binary hardening (PIE, stack canaries, ARC, encryption),
+  risky APIs, and hardcoded secrets in the bundle.
 
 Dynamic analysis (dynamic) - live app on a device/emulator:
   Runtime crypto & TLS trust handling, insecure storage, WebView config,

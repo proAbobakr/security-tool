@@ -1,6 +1,6 @@
-# Android Security Analyzer
+# Mobile Security Analyzer
 
-A comprehensive OWASP-based security analysis tool for Android applications. Performs **static analysis** of APK, AAR, and JAR files and **dynamic (runtime) analysis** of a live app on a device/emulator, following the OWASP Mobile Top 10, MASVS, and the Mobile Application Security Testing Guide (MASTG).
+A comprehensive OWASP-based security analysis tool for mobile applications. Performs **static analysis** of Android APK, AAR, and JAR files and iOS **IPA** files, and **dynamic (runtime) analysis** of a live Android app on a device/emulator, following the OWASP Mobile Top 10, MASVS, and the Mobile Application Security Testing Guide (MASTG).
 
 > Intended for authorized assessment of applications you own or are explicitly permitted to test.
 
@@ -10,6 +10,7 @@ A comprehensive OWASP-based security analysis tool for Android applications. Per
 - **OWASP Mobile Top 10** coverage
 - **MASVS** compliance checking
 - **Static** analysis of **APK**, **AAR**, and **JAR** files
+- **Static** analysis of iOS **IPA** files: App Transport Security, entitlements, binary hardening, risky APIs, bundled secrets
 - **Dynamic** (runtime) analysis of a live app: crypto & TLS trust handling, insecure storage, WebView config, and sensitive data in logs/network traffic
 - Detailed security findings with remediation recommendations
 
@@ -123,6 +124,46 @@ python -m analyzer.cli dynamic com.example.app --no-frida --no-logcat --har sess
 ```
 
 **Requirements:** `adb` (Android platform-tools) and a `frida-server` on the device matching your Frida version; `mitmproxy` only for `--traffic`. Any unavailable component is skipped with a clear message rather than failing the run — so a partial setup (e.g. offline HAR analysis) still produces a report.
+
+### iOS (IPA) Static Analysis
+
+`.ipa` files go through the same `analyze` and `batch` commands. The file type is picked from the extension.
+
+```bash
+python -m analyzer.cli analyze MyApp.ipa                         # HTML report
+python -m analyzer.cli analyze MyApp.ipa -f console -s MEDIUM    # quick look in the terminal
+python -m analyzer.cli batch ./builds --pattern "*.ipa" -f json  # every IPA in a folder
+```
+
+| Area | Checks |
+|------|--------|
+| **Info.plist** | ATS disabled globally / for web content / for media, per-domain cleartext HTTP, TLS 1.0/1.1, no forward secrecy; custom URL schemes; privacy permissions; outdated `MinimumOSVersion`; `UIFileSharingEnabled` |
+| **Signing** | `get-task-allow` (debuggable build) and development `aps-environment`, read from the binary's code signature or `embedded.mobileprovision`; provisioning type (development, ad-hoc, enterprise, App Store) |
+| **Binary** | PIE, stack canaries, ARC, FairPlay encryption (`cryptid`); weak hashes (`CC_MD5`, `CC_SHA1`), `rand()`, unsafe C functions, `NSLog`, `UIWebView`, `kSecAttrAccessibleAlways*` |
+| **Bundle** | Hardcoded secrets in plist/JSON/JS/config files and in unencrypted binary strings; bundled `.p12` keys and databases |
+
+The analyzer reads the archive in memory and never extracts it, and it parses Mach-O binaries (thin or universal) with its own pure-Python reader, so it needs no Xcode tools. App Store downloads are FairPlay-encrypted: symbol checks still work, but string scanning of the binary is skipped. A development or ad-hoc build from your own pipeline gives the most complete results.
+
+#### Running on macOS
+
+IPA analysis only needs Python 3.8+ and `click` (`colorama` adds color). The Android dependencies are not needed:
+
+```bash
+git clone https://github.com/proAbobakr/security-tool.git
+cd security-tool
+git checkout claude/android-static-analysis-016e32FjzcpmpSoP8XQoqCRh   # until merged
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install click colorama
+
+python -m analyzer.cli analyze ~/Downloads/MyApp.ipa -f html -o myapp-report.html
+open myapp-report.html
+```
+
+To analyze APKs on the same Mac as well, run `pip install -r requirements.txt` instead.
+
+Exporting an IPA from Xcode: **Product → Archive**, then in the Organizer choose **Distribute App → Custom → Development** (or Ad Hoc) and export. The `.ipa` is in the exported folder.
 
 ### Gradle Integration
 
@@ -277,6 +318,9 @@ security-tool/
 │   ├── owasp_checks.py       # Static OWASP security checks
 │   ├── reporter.py           # Report generation (HTML/JSON/MD/console)
 │   ├── cli.py                # Command-line interface
+│   ├── ios/                  # iOS static analysis
+│   │   ├── ipa.py            # IPA checks (plist, signing, binary, bundle)
+│   │   └── macho.py          # pure-Python Mach-O reader
 │   └── dynamic/              # Dynamic (runtime) analysis
 │       ├── runner.py         # Orchestrator -> unified findings
 │       ├── device.py         # adb wrapper
@@ -350,6 +394,11 @@ This tool provides automated security analysis based on OWASP guidelines. It sho
 - 💬 [Discussions](https://github.com/yourusername/security-tool/discussions)
 
 ## Changelog
+
+### Version 1.2.0
+- iOS IPA static analysis through `analyze` and `batch`
+- Pure-Python Mach-O reader (no Xcode tools needed; runs on macOS and Linux)
+- HTML reports now escape all app-controlled text, so a malicious app's strings can't inject script into the report
 
 ### Version 1.1.0
 - Dynamic (runtime) analysis: `dynamic` and `build-agent` commands
